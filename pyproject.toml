@@ -1,0 +1,38 @@
+[tool.poetry]
+name = "fuzz-flow-aggregator"
+version = "0.1.0"
+readme = "README.md"
+package-mode = false
+
+[tool.poetry.dependencies]
+python = "^3.14"
+minio = "7.2.20"
+pydantic-settings = "2.14.1"
+aiohttp = "3.14.1"
+
+[tool.poetry.group.dev.dependencies]
+ruff = "^0.15.16"
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.ruff]
+line-length = 88
+target-version = "py314"
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "C4",
+]
+
+ignore = [
+    "E501",
+    "W191"
+]
