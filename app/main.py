@@ -14,6 +14,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+
 logger = logging.getLogger(__name__)
 
 TERMINAL_STATUSES = {"completed", "failed"}
@@ -26,7 +27,7 @@ class SessionState:
     prefix: str
     last_status: str | None = None
     known_crash_hashes: set[str] = field(default_factory=set)
-    known_worker_ids: set[int] = field(default_factory=set)
+    worker_name_to_id: dict[str, int] = field(default_factory=dict)
 
 
 class Aggregator:
@@ -42,6 +43,7 @@ class Aggregator:
         self.running = True
         self.active_sessions: dict[int, SessionState] = {}
         self.finished_sessions: set[int] = set()
+
 
     @staticmethod
     def group_files_by_session(files: list[str]) -> dict[int, dict[str, Any]]:
@@ -60,6 +62,7 @@ class Aggregator:
 
         return groups
 
+
     async def discover_sessions(self, groups: dict[int, dict[str, Any]]):
         for session_id, group in groups.items():
             if (
@@ -69,6 +72,7 @@ class Aggregator:
                 continue
 
             backend_session = await self.backend.get_session(session_id)
+
             if backend_session is None:
                 logger.warning(
                     f"session_{session_id} found in MinIO but is not registered in Backend — ignoring"
@@ -91,6 +95,7 @@ class Aggregator:
                 backend_session=backend_session,
             )
 
+
     async def _build_session_state(
         self,
         project_id: int,
@@ -102,7 +107,7 @@ class Aggregator:
         known_hashes = {c["crash_hash"] for c in crashes if c.get("crash_hash")}
 
         workers = await self.backend.get_session_workers(session_id)
-        known_worker_ids = {w["id"] for w in workers}
+        worker_name_to_id = {w["name"]: w["id"] for w in workers}
 
         return SessionState(
             session_id=session_id,
@@ -110,13 +115,14 @@ class Aggregator:
             prefix=prefix,
             last_status=backend_session["status"],
             known_crash_hashes=known_hashes,
-            known_worker_ids=known_worker_ids,
+            worker_name_to_id=worker_name_to_id
         )
+
 
     async def process_session(self, state: SessionState, files: list[str]):
         session_json = None
         metrics_json = None
-        worker_files: dict[int, dict[str, str]] = {}
+        worker_files: dict[str, dict[str, str]] = {}
         crash_files: dict[str, dict[str, str]] = {}
 
         for path in files:
@@ -129,15 +135,17 @@ class Aggregator:
             elif "/crashes/" in rel:
                 self._collect_crash_file(crash_files, path, rel)
             elif rel.startswith("workers/"):
-                worker_id = processor.parse_worker_id(path)
-                if worker_id is None:
+                worker_name = processor.parse_worker_name(path)
+
+                if worker_name is None:
                     continue
+
                 if "/crashes/" in rel:
                     self._collect_crash_file(crash_files, path, rel)
                 elif rel.endswith("stats.json"):
-                    worker_files.setdefault(worker_id, {})["stats"] = path
+                    worker_files.setdefault(worker_name, {})["stats"] = path
                 elif rel.endswith("status.json"):
-                    worker_files.setdefault(worker_id, {})["status"] = path
+                    worker_files.setdefault(worker_name, {})["status"] = path
 
         if session_json is None:
             logger.debug(
@@ -157,8 +165,10 @@ class Aggregator:
         crash_files: dict[str, dict[str, str]], path: str, rel: str
     ):
         crash_id = processor.parse_crash_id(path)
+
         if crash_id is None:
             return
+        
         entry = crash_files.setdefault(crash_id, {})
         if rel.endswith("metadata.json"):
             entry["metadata"] = path
@@ -166,6 +176,7 @@ class Aggregator:
             entry["sanitizer"] = path
         elif rel.endswith("input.bin"):
             entry["input"] = path
+
 
     async def _sync_session(
         self,
@@ -177,10 +188,12 @@ class Aggregator:
             return
 
         payload = processor.normalize_session_metrics(session_json, metrics_json)
+
         if not payload:
             return
 
         updated = await self.backend.update_session(state.session_id, **payload)
+
         if updated:
             state.last_status = updated["status"]
             logger.info(
@@ -188,13 +201,16 @@ class Aggregator:
                 f"executions={updated['executions']} crashes={updated['crashes_count']}"
             )
 
+
     async def _sync_workers(
-        self, state: SessionState, worker_files: dict[int, dict[str, str]]
+        self, state: SessionState, worker_files: dict[str, dict[str, str]]
     ):
-        for worker_id, files in worker_files.items():
-            if worker_id not in state.known_worker_ids:
+        for worker_name, files in worker_files.items():
+            db_id = state.worker_name_to_id.get(worker_name)
+
+            if db_id is None:
                 logger.warning(
-                    f"session_{state.session_id}: worker_{worker_id} found in MinIO "
+                    f"session_{state.session_id}: {worker_name} found in MinIO "
                     f"but is not registered in Backend — skipping update"
                 )
                 continue
@@ -204,6 +220,7 @@ class Aggregator:
                 if "stats" in files
                 else None
             )
+
             status_json = (
                 self.minio_client.read_json_file(files["status"])
                 if "status" in files
@@ -211,28 +228,35 @@ class Aggregator:
             )
 
             payload = processor.normalize_worker_metrics(stats_json, status_json)
+
             if not payload:
                 continue
 
-            await self.backend.update_worker(worker_id, **payload)
+            await self.backend.update_worker(db_id, **payload)
+
 
     async def _sync_crashes(
         self, state: SessionState, crash_files: dict[str, dict[str, str]]
     ):
-        for files in crash_files.items():
+        for _, files in crash_files.items():
             if "metadata" not in files:
                 continue
 
             metadata = self.minio_client.read_json_file(files["metadata"])
+
             if not metadata:
                 continue
 
             crash_type = metadata.get("crash_type", "unknown")
+            target_binary = metadata.get("target_binary")
+            reproducer_args = f"{target_binary} < {files['input']}" if target_binary and "input" in files else None
+
             sanitizer_output = (
                 self.minio_client.read_log_file(files["sanitizer"])
                 if "sanitizer" in files
                 else None
             )
+
             input_bytes = (
                 self.minio_client.read_bin_file(files["input"])
                 if "input" in files
@@ -242,6 +266,7 @@ class Aggregator:
             crash_hash = processor.compute_crash_hash(
                 crash_type, sanitizer_output, input_bytes
             )
+
             if crash_hash in state.known_crash_hashes:
                 continue
 
@@ -251,19 +276,25 @@ class Aggregator:
                 input_path=files.get("input", ""),
                 crash_hash=crash_hash,
                 sanitizer_output=sanitizer_output,
+                reproducer_args=reproducer_args
             )
+
             if created:
                 state.known_crash_hashes.add(crash_hash)
+
 
     def _stop_tracking(self, state: SessionState):
         logger.info(
             f"session_{state.session_id} reached status={state.last_status} — stopping tracking"
         )
+
         self.active_sessions.pop(state.session_id, None)
         self.finished_sessions.add(state.session_id)
 
+
     async def scan_and_process(self):
         files = self.minio_client.get_result_files()
+
         if not files:
             return
 
@@ -275,6 +306,7 @@ class Aggregator:
 
             if group:
                 await self.process_session(state, group["files"])
+
 
     async def poll_and_process(self):
         logger.info("=" * 70)
@@ -293,6 +325,7 @@ class Aggregator:
 
             await asyncio.sleep(settings.poll_interval)
 
+
     def shutdown(self):
         logger.info("Shutting down aggregator...")
         logger.info(f"Active sessions: {len(self.active_sessions)}")
@@ -307,6 +340,7 @@ async def main():
         aggregator = Aggregator(backend)
 
         loop = asyncio.get_running_loop()
+
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, aggregator.shutdown)
 

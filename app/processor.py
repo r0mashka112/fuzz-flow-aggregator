@@ -24,6 +24,11 @@ def parse_worker_id(path: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def parse_worker_name(path: str) -> str | None:
+    match = _WORKER_ID_RE.search(path)
+    return f"worker_{match.group(1)}" if match else None
+
+
 def parse_crash_id(path: str) -> str | None:
     match = _CRASH_ID_RE.search(path)
     return match.group(1) if match else None
@@ -65,6 +70,7 @@ def normalize_session_metrics(
         payload["executions"] = metrics_json.get("executions", 0)
         payload["exec_per_sec"] = metrics_json.get("exec_per_sec", 0.0)
         payload["corpus_size"] = metrics_json.get("corpus_size", 0)
+        payload["crashes_count"] = metrics_json.get("crashes_count", 0)
 
     return payload
 
